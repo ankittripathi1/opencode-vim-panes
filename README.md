@@ -31,7 +31,7 @@ Press `Esc` in the prompt to enter NORMAL. The cursor turns into a block and the
 
 - `Enter` in NORMAL sends the prompt and goes back to typing.
 - `Esc` in NORMAL works like before, so a double `Esc` still stops a running session.
-- Copy and paste use the plugin's own register, not the system clipboard.
+- Copy and delete put text on the system clipboard, and `p`/`P` paste from it (`pbcopy`/`pbpaste` on Mac, PowerShell on Windows, `wl-copy` or `xclip` on Linux). Copied lines end with a newline, so they paste back as lines.
 - Not supported yet: counts (`3j`), text objects (`ciw`), `e`, `f`/`t`.
 
 The plugin edits the prompt through an internal OpenTUI object (`renderer.currentFocusedEditor`), not the official plugin API. An OpenCode update can break it. If that happens, remove the link and OpenCode works as before.
@@ -41,6 +41,8 @@ The plugin edits the prompt through an internal OpenTUI object (`renderer.curren
 OpenCode has no command to hide the left sidebar, so this plugin flips `tabs.mode` in `cli.json` between `off` and its last value. The TUI reloads `cli.json` on save.
 
 Command id `sidebars.tabs.toggle`, default `ctrl+l`.
+
+It also fixes the terminal toggle. While the terminal pane has focus it sends every key to the shell, so the `terminal.toggle` key could open the pane but not close it. The plugin catches the `terminal.toggle` keys first, so the same key closes it.
 
 ## Keybinds I use
 

@@ -13,11 +13,15 @@
  * VISUAL / VISUAL LINE:
  *   the same moves, then d x (delete) y (copy) c (change) p (replace), Esc or v/V to cancel
  *
+ * Copy and delete put the text on the system clipboard, and p/P paste from it (like vim's
+ * clipboard=unnamedplus). Copied lines end with a newline, so they paste back as lines.
+ *
  * It works on the focused prompt editor directly (renderer.currentFocusedEditor). That object is
  * not part of the official plugin API, so an OpenCode update may break this plugin.
  */
 import { Plugin } from "@opencode/plugin/tui"
 import { createSignal, Show } from "solid-js"
+import { spawnSync } from "node:child_process"
 
 // The subset of the OpenTUI editor renderable this plugin uses.
 type Editor = {
@@ -48,6 +52,37 @@ type Command = { bind: string; run: () => void | false }
 
 const LABEL: Record<Mode, string> = { insert: "", normal: "NORMAL", visual: "VISUAL", vline: "VISUAL LINE" }
 
+// System clipboard commands per platform: [copy, paste].
+const CLIPBOARD: Record<string, [string[], string[]]> = {
+  darwin: [["pbcopy"], ["pbpaste"]],
+  win32: [
+    ["powershell", "-NoProfile", "-Command", "Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
+    ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+  ],
+  linux: process.env.WAYLAND_DISPLAY
+    ? [["wl-copy"], ["wl-paste", "--no-newline"]]
+    : [
+        ["xclip", "-selection", "clipboard"],
+        ["xclip", "-selection", "clipboard", "-o"],
+      ],
+}
+
+const writeClipboard = (text: string) => {
+  const cmd = CLIPBOARD[process.platform]?.[0]
+  if (cmd) spawnSync(cmd[0], cmd.slice(1), { input: text })
+}
+
+// Returns undefined when there is no clipboard tool, so the caller can use its own register.
+const readClipboard = () => {
+  const cmd = CLIPBOARD[process.platform]?.[1]
+  if (!cmd) return undefined
+  const result = spawnSync(cmd[0], cmd.slice(1), { encoding: "utf8" })
+  if (result.status !== 0 || typeof result.stdout !== "string") return undefined
+  const text = result.stdout.replace(/\r\n/g, "\n")
+  // PowerShell always adds one newline after its output.
+  return process.platform === "win32" ? text.replace(/\n$/, "") : text
+}
+
 // Keys that may be typed as plain text. In NORMAL and VISUAL, the unused ones are swallowed.
 const PRINTABLE = [..."abcdefghijklmnopqrstuvwxyz0123456789`-=[]\\;',./"]
 
@@ -57,7 +92,20 @@ export default Plugin.define({
     const [mode, setMode] = createSignal<Mode>("insert")
     let editor: Editor | undefined
     let savedCursor: unknown
+    // Copies go to the system clipboard. This register is the fallback when no clipboard tool works.
     let register = { text: "", linewise: false }
+
+    // Lines are copied with a trailing newline, so they paste as lines here and in other apps.
+    const save = (text: string, linewise: boolean) => {
+      register = { text, linewise }
+      writeClipboard(linewise ? text + "\n" : text)
+    }
+
+    const load = () => {
+      const clip = readClipboard()
+      if (clip === undefined) return register
+      return clip.endsWith("\n") ? { text: clip.slice(0, -1), linewise: true } : { text: clip, linewise: false }
+    }
     // Visual selection: anchor is where v/V was pressed, head follows the cursor.
     let anchor = 0
     let head = 0
@@ -225,7 +273,7 @@ export default Plugin.define({
         run: when(["normal"], (ed) => {
           const { off, end } = line(ed)
           if (off >= end) return
-          register = { text: cut(ed, off, off + 1), linewise: false }
+          save(cut(ed, off, off + 1), false)
           ed.cursorOffset = Math.min(off, lastChar(ed))
         }),
       },
@@ -233,14 +281,14 @@ export default Plugin.define({
         bind: "shift+x,X",
         run: when(["normal"], (ed) => {
           const { off, start } = line(ed)
-          if (off > start) register = { text: cut(ed, off - 1, off), linewise: false }
+          if (off > start) save(cut(ed, off - 1, off), false)
         }),
       },
       {
         bind: "dd",
         run: when(["normal"], (ed) => {
           const { text, start, end } = line(ed)
-          register = { text: text.slice(start, end), linewise: true }
+          save(text.slice(start, end), true)
           const [from, to] = lineCutRange(text, start, end)
           cut(ed, from, to)
           ed.cursorOffset = Math.min(from, ed.plainText.length)
@@ -253,37 +301,39 @@ export default Plugin.define({
         bind: "yy",
         run: when(["normal"], (ed) => {
           const { text, start, end } = line(ed)
-          register = { text: text.slice(start, end), linewise: true }
+          save(text.slice(start, end), true)
         }),
       },
       {
         bind: "p",
         run: when(["normal"], (ed) => {
-          if (!register.text) return
+          const reg = load()
+          if (!reg.text) return
           const { off, end } = line(ed)
-          if (register.linewise) {
+          if (reg.linewise) {
             ed.cursorOffset = end
-            ed.insertText("\n" + register.text)
+            ed.insertText("\n" + reg.text)
             ed.cursorOffset = end + 1
             return
           }
           ed.cursorOffset = Math.min(off + 1, end)
-          ed.insertText(register.text)
+          ed.insertText(reg.text)
           ed.moveCursorLeft()
         }),
       },
       {
         bind: "shift+p,P",
         run: when(["normal"], (ed) => {
-          if (!register.text) return
-          if (register.linewise) {
+          const reg = load()
+          if (!reg.text) return
+          if (reg.linewise) {
             const { start } = line(ed)
             ed.cursorOffset = start
-            ed.insertText(register.text + "\n")
+            ed.insertText(reg.text + "\n")
             ed.cursorOffset = start
             return
           }
-          ed.insertText(register.text)
+          ed.insertText(reg.text)
           ed.moveCursorLeft()
         }),
       },
@@ -302,12 +352,12 @@ export default Plugin.define({
 
     // ---- VISUAL ----
 
-    // Deletes the selection, saves it in the register, and returns where it started.
+    // Deletes the selection, copies it, and returns where it started.
     const cutVisual = (ed: Editor) => {
       const text = ed.plainText
       const [start, end] = visualRange(ed)
       const linewise = mode() === "vline"
-      register = { text: text.slice(start, end), linewise }
+      save(text.slice(start, end), linewise)
       const [from, to] = linewise ? lineCutRange(text, start, end) : [start, end]
       cut(ed, from, to)
       return from
@@ -326,7 +376,7 @@ export default Plugin.define({
         bind: "y",
         run: when(["visual", "vline"], (ed) => {
           const [start, end] = visualRange(ed)
-          register = { text: ed.plainText.slice(start, end), linewise: mode() === "vline" }
+          save(ed.plainText.slice(start, end), mode() === "vline")
           head = start
           toNormal(ed)
         }),
@@ -336,7 +386,7 @@ export default Plugin.define({
         run: when(["visual", "vline"], (ed) => {
           const linewise = mode() === "vline"
           const [start, end] = visualRange(ed)
-          register = { text: ed.plainText.slice(start, end), linewise }
+          save(ed.plainText.slice(start, end), linewise)
           // Changing lines keeps one empty line to type into.
           cut(ed, start, end)
           toInsert()
@@ -345,7 +395,7 @@ export default Plugin.define({
       {
         bind: "p",
         run: when(["visual", "vline"], (ed) => {
-          const paste = register.text
+          const paste = load().text
           const [start, end] = visualRange(ed)
           cut(ed, start, end)
           ed.insertText(paste)
